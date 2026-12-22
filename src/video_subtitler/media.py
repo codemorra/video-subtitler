@@ -156,3 +156,89 @@ def extract_track(video: Path, track: SubtitleTrack, output: Path) -> None:
             str(output),
         ]
     )
+
+
+MP4_SUFFIXES = frozenset({".mp4", ".m4v", ".mov"})
+
+
+@dataclass(frozen=True)
+class NewTrack:
+    """An SRT file to embed.
+
+    Attributes:
+        path: SRT file.
+        language: Language of the subtitles, or None if unknown (tagged `und`).
+        title: Track title shown by players; defaults to the language name.
+        default: Whether players should show this track by default.
+    """
+
+    path: Path
+    language: Language | None
+    title: str | None = None
+    default: bool = False
+
+
+def mux_command(
+    video: Path, tracks: list[NewTrack], output: Path, existing_subtitles: int
+) -> list[str]:
+    """Build the ffmpeg command that copies a video and appends subtitle tracks.
+
+    Video, audio, existing subtitle and attachment streams are copied without re-encoding.
+    Other streams (e.g. MP4 timecode/data streams) are dropped because they often cannot be
+    copied. If a new track is marked default, existing subtitle tracks lose their default flag so
+    that players pick the new one.
+
+    Args:
+        video: Source video.
+        tracks: SRT files to add, in order.
+        output: Target file; its suffix selects the subtitle codec (`mov_text` for MP4 family,
+            `srt` otherwise).
+        existing_subtitles: Number of subtitle streams already in the video.
+
+    Returns:
+        The ffmpeg command line.
+    """
+    codec = "mov_text" if output.suffix.lower() in MP4_SUFFIXES else "srt"
+    command = ["ffmpeg", "-v", "error", "-y", "-i", str(video)]
+    for track in tracks:
+        command += ["-i", str(track.path)]
+    command += ["-map", "0:v?", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?"]
+    for number in range(1, len(tracks) + 1):
+        command += ["-map", str(number)]
+    command += ["-c", "copy"]
+    if any(track.default for track in tracks):
+        for number in range(existing_subtitles):
+            command += [f"-disposition:s:{number}", "0"]
+    for offset, track in enumerate(tracks):
+        # Output subtitle streams are numbered after the copied ones
+        number = existing_subtitles + offset
+        title = track.title or (track.language.name if track.language else "Unknown")
+        command += [
+            f"-c:s:{number}",
+            codec,
+            f"-metadata:s:s:{number}",
+            f"language={track.language.tag if track.language else 'und'}",
+            f"-metadata:s:s:{number}",
+            f"title={title}",
+            f"-disposition:s:{number}",
+            "default" if track.default else "0",
+        ]
+        if codec == "mov_text":
+            # MP4 stores no track title; players show the handler name instead
+            command += [f"-metadata:s:s:{number}", f"handler_name={title}"]
+    command.append(str(output))
+    return command
+
+
+def mux(video: Path, tracks: list[NewTrack], output: Path) -> None:
+    """Write a copy of the video with the given SRT files as additional subtitle tracks.
+
+    Args:
+        video: Source video; never modified.
+        tracks: SRT files to add.
+        output: Target file (same container type as the video).
+
+    Raises:
+        MediaError: If ffprobe or ffmpeg fails.
+    """
+    run_tool(mux_command(video, tracks, output, len(subtitle_tracks(video))))

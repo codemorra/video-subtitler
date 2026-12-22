@@ -33,7 +33,7 @@ from .files import (
     split_language_suffix,
 )
 from .languages import Language, get_language
-from .media import choose_track, extract_track, subtitle_tracks
+from .media import NewTrack, choose_track, extract_track, mux, subtitle_tracks
 from .ollama import OllamaError, chat, list_models
 from .progress import Progress
 from .srt import Cue, read_srt, write_srt
@@ -301,6 +301,52 @@ def cmd_translate(args: argparse.Namespace) -> int:
     return run_each(items, errors, process)
 
 
+def cmd_mux(args: argparse.Namespace) -> int:
+    """Embed SRT files as subtitle tracks into a copy of a video.
+
+    Args:
+        args: Parsed arguments of the `mux` subcommand.
+
+    Returns:
+        Exit code.
+
+    Raises:
+        UsageError: If `--lang` is combined with several SRT files.
+    """
+    if args.lang and len(args.srts) > 1:
+        raise UsageError("--lang can only be used with a single SRT file")
+    items, errors = expand_inputs([args.video, *args.srts], VIDEO_SUFFIXES | SRT_SUFFIXES)
+    if errors:
+        return run_each([], errors, lambda item: None)
+    video = InputFile(args.video)
+    to_directory = output_is_directory(args.output, [video])
+
+    def process(item: InputFile) -> None:
+        name = f"{item.path.stem}.subs{item.path.suffix}"
+        output = output_path(item, name, args.output, to_directory)
+        if output.suffix.lower() != item.path.suffix.lower():
+            raise FileFailed(f"output must keep the container type ({item.path.suffix})")
+        check_output(output, [args.video, *args.srts], args.overwrite)
+
+        tracks = []
+        for number, srt in enumerate(args.srts):
+            # Validate early: ffmpeg's own SRT errors are much less helpful
+            if not read_srt(srt):
+                raise FileFailed(f"{srt}: no subtitle lines")
+            code = split_language_suffix(srt)[1] or args.lang
+            language = get_language(code) if code else None
+            tracks.append(NewTrack(srt, language, default=number == 0))
+            print(
+                f"  adding {srt.name} ({language.name if language else 'language unknown'})",
+                file=sys.stderr,
+            )
+        with atomic_output(output) as temp:
+            mux(item.path, tracks, temp)
+        print(f"  -> {output}", file=sys.stderr)
+
+    return run_each([video], [], process)
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     """Show, set or interactively configure the settings.
 
@@ -438,6 +484,24 @@ def build_parser() -> argparse.ArgumentParser:
     add_translate_options(translate)
     add_output_options(translate)
     translate.set_defaults(handler=cmd_translate)
+
+    mux_parser = commands.add_parser(
+        "mux",
+        help="embed SRT files as subtitle tracks into a copy of a video",
+        description="Write <name>.subs<ext> with the SRT files added as subtitle tracks. "
+        "Languages come from the file names (name.de.srt). The first SRT becomes the default "
+        "track. Video and audio are copied without re-encoding.",
+    )
+    mux_parser.add_argument("video", type=Path, metavar="VIDEO", help="MP4 or MKV file")
+    mux_parser.add_argument("srts", nargs="+", type=Path, metavar="SRT", help="subtitle files")
+    mux_parser.add_argument(
+        "--lang",
+        type=language_code,
+        metavar="LANG",
+        help="language of a single SRT whose file name has no language suffix",
+    )
+    add_output_options(mux_parser)
+    mux_parser.set_defaults(handler=cmd_mux)
 
     config = commands.add_parser(
         "config",
