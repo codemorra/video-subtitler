@@ -61,3 +61,42 @@ def list_models(url: str, timeout: float = 10) -> list[str]:
         return sorted(str(model["name"]) for model in response["models"])
     except (KeyError, TypeError) as error:
         raise OllamaError(f"unexpected response from {url}/api/tags") from error
+
+
+def chat(
+    url: str,
+    model: str,
+    messages: list[dict[str, str]],
+    response_format: dict[str, Any] | None = None,
+    temperature: float = 0.2,
+    timeout: float = 900,
+) -> str:
+    """Send a non-streaming chat request and return the reply text.
+
+    Args:
+        url: Base URL of the Ollama server.
+        model: Model name.
+        messages: Chat messages with `role` and `content`.
+        response_format: JSON schema the reply must follow (Ollama structured outputs).
+        temperature: Sampling temperature; low values keep translations literal.
+        timeout: Socket timeout in seconds; generous because large models can be slow.
+
+    Returns:
+        The content of the reply message.
+
+    Raises:
+        OllamaError: On connection problems, HTTP errors or an unexpected response.
+    """
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "options": {"temperature": temperature},
+    }
+    if response_format is not None:
+        body["format"] = response_format
+    response = _request(url, "/api/chat", body, timeout)
+    try:
+        return str(response["message"]["content"])
+    except (KeyError, TypeError) as error:
+        raise OllamaError(f"unexpected response from {url}/api/chat") from error

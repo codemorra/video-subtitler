@@ -3,14 +3,24 @@
 import argparse
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import KEYS, ConfigError, config_path, interactive_setup, load_config, save_config
+from .config import (
+    KEYS,
+    ConfigError,
+    config_path,
+    interactive_setup,
+    load_config,
+    require_ollama_model,
+    save_config,
+)
 from .config import set_value as set_config_value
 from .files import (
+    SRT_SUFFIXES,
     VIDEO_SUFFIXES,
     FileFailed,
     InputFile,
@@ -20,11 +30,14 @@ from .files import (
     expand_inputs,
     output_is_directory,
     output_path,
+    split_language_suffix,
 )
-from .languages import get_language
-from .ollama import OllamaError
+from .languages import Language, get_language
+from .media import choose_track, extract_track, subtitle_tracks
+from .ollama import OllamaError, chat, list_models
 from .progress import Progress
-from .srt import write_srt
+from .srt import Cue, read_srt, write_srt
+from .translate import DEFAULT_BATCH_SIZE, RESPONSE_SCHEMA, TranslationError, Translator
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -97,6 +110,7 @@ def run_each(
             OSError,
             RuntimeError,
             OllamaError,
+            TranslationError,
             subprocess.CalledProcessError,
             FFmpegError,
         ) as error:
@@ -172,6 +186,121 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
     return run_each(items, errors, process)
 
 
+def ollama_settings(args: argparse.Namespace) -> tuple[str, str]:
+    """Determine Ollama URL and model and check that the model is installed.
+
+    Command line overrides win over the config; a missing model triggers the first-use setup.
+
+    Args:
+        args: Parsed arguments with `ollama_url` and `model`.
+
+    Returns:
+        (URL, model name).
+
+    Raises:
+        ConfigError: If no model is configured or it is not installed.
+        OllamaError: If Ollama is unreachable.
+    """
+    config = load_config()
+    if not args.model:
+        config = require_ollama_model(config, interactive=sys.stdin.isatty())
+    url: str = args.ollama_url or config.ollama_url
+    model: str = args.model or config.ollama_model or ""
+    installed = list_models(url)
+    # Ollama resolves a name without tag to `:latest`
+    if model not in installed and f"{model}:latest" not in installed:
+        raise ConfigError(
+            f"model '{model}' is not installed on {url}; installed: {', '.join(installed) or '-'}"
+        )
+    return url, model
+
+
+def translate_cues(
+    cues: list[Cue],
+    source: Language | None,
+    target: Language,
+    ollama: tuple[str, str],
+    batch_size: int,
+) -> list[Cue]:
+    """Translate cues via Ollama with a progress display.
+
+    Args:
+        cues: Cues in the source language.
+        source: Source language, or None if unknown.
+        target: Target language.
+        ollama: (URL, model) from `ollama_settings()`.
+        batch_size: Lines per request.
+
+    Returns:
+        The translated cues.
+    """
+    url, model = ollama
+    translator = Translator(
+        lambda messages: chat(url, model, messages, RESPONSE_SCHEMA), source, target, batch_size
+    )
+    progress = Progress("translating")
+    print(
+        f"  translating {source.name if source else 'unknown language'} -> {target.name}",
+        file=sys.stderr,
+    )
+    progress.update(0.0, f"0/{len(cues)} lines")
+    result = translator.translate(
+        cues, lambda done, total: progress.update(done / total, f"{done}/{total} lines")
+    )
+    progress.finish(f"{len(result)} lines")
+    return result
+
+
+def cmd_translate(args: argparse.Namespace) -> int:
+    """Translate SRT files or embedded subtitle tracks into SRT files.
+
+    Args:
+        args: Parsed arguments of the `translate` subcommand.
+
+    Returns:
+        Exit code.
+    """
+    target = get_language(args.to)
+    items, errors, to_directory = resolve_inputs(args, SRT_SUFFIXES)
+    ollama = ollama_settings(args) if items else ("", "")
+
+    def process(item: InputFile) -> None:
+        is_srt = item.path.suffix.lower() == ".srt"
+        stem, name_language = split_language_suffix(item.path) if is_srt else (item.path.stem, None)
+        output = output_path(item, f"{stem}.{target.code}.srt", args.output, to_directory)
+        check_output(output, [item.path], args.overwrite)
+
+        if is_srt:
+            if args.track is not None:
+                raise FileFailed("--track only applies to videos")
+            cues = read_srt(item.path)
+            source_code = args.source or name_language
+            source = get_language(source_code) if source_code else None
+        else:
+            track = choose_track(subtitle_tracks(item.path), args.track, target)
+            print(
+                f"  using subtitle track {track.number} ({track.codec}, "
+                f"{track.language.name if track.language else 'language unknown'})",
+                file=sys.stderr,
+            )
+            with tempfile.TemporaryDirectory(prefix="subtitler-") as temp_dir:
+                extracted = Path(temp_dir) / "track.srt"
+                extract_track(item.path, track, extracted)
+                cues = read_srt(extracted)
+            source = get_language(args.source) if args.source else track.language
+
+        if source == target:
+            raise SkipFile(f"subtitles are already in {target.name}")
+        if not cues:
+            raise FileFailed("no subtitle lines found")
+        translated = translate_cues(cues, source, target, ollama, args.batch_size)
+        with atomic_output(output) as temp:
+            write_srt(translated, temp)
+        print(f"  -> {output}", file=sys.stderr)
+
+    return run_each(items, errors, process)
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     """Show, set or interactively configure the settings.
 
@@ -234,6 +363,37 @@ def add_transcribe_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def positive_int(value: str) -> int:
+    """Argparse type for integers greater than zero."""
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return number
+
+
+def add_translate_options(parser: argparse.ArgumentParser) -> None:
+    """Add target language, track selection and Ollama options, shared by `translate` and `run`."""
+    parser.add_argument(
+        "--to", required=True, type=language_code, metavar="LANG", help="target language"
+    )
+    parser.add_argument(
+        "--track",
+        type=int,
+        metavar="N",
+        help="embedded subtitle track to translate (0 = first subtitle track); "
+        "default: first text track not in the target language",
+    )
+    parser.add_argument("--model", metavar="NAME", help="override the configured Ollama model")
+    parser.add_argument("--ollama-url", metavar="URL", help="override the configured Ollama URL")
+    parser.add_argument(
+        "--batch-size",
+        type=positive_int,
+        default=DEFAULT_BATCH_SIZE,
+        metavar="N",
+        help="subtitle lines per LLM request (default: %(default)s)",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argument parser with all subcommands.
 
@@ -259,6 +419,26 @@ def build_parser() -> argparse.ArgumentParser:
     add_output_options(transcribe)
     transcribe.set_defaults(handler=cmd_transcribe)
 
+    translate = commands.add_parser(
+        "translate",
+        help="translate SRT files or embedded subtitles into SRT",
+        description="Translate SRT files or a video's embedded text subtitle track with Ollama "
+        "into <name>.<lang>.srt. Directories are searched for SRT files.",
+    )
+    translate.add_argument(
+        "inputs", nargs="+", type=Path, metavar="INPUT", help="SRT file, video or directory"
+    )
+    translate.add_argument(
+        "--from",
+        dest="source",
+        type=language_code,
+        metavar="LANG",
+        help="source language (default: from the file name, e.g. name.es.srt, or the track tag)",
+    )
+    add_translate_options(translate)
+    add_output_options(translate)
+    translate.set_defaults(handler=cmd_translate)
+
     config = commands.add_parser(
         "config",
         help="show or change the settings",
@@ -280,7 +460,7 @@ def main() -> None:
     except UsageError as error:
         print(f"subtitler: error: {error}", file=sys.stderr)
         code = EXIT_USAGE
-    except (ConfigError, OSError) as error:
+    except (ConfigError, OllamaError, OSError) as error:
         print(f"subtitler: error: {error}", file=sys.stderr)
         code = EXIT_FAILED
     except (KeyboardInterrupt, EOFError):

@@ -175,3 +175,22 @@ def atomic_output(path: Path) -> Iterator[Path]:
         temp.replace(path)
     finally:
         temp.unlink(missing_ok=True)
+
+
+def split_language_suffix(path: Path) -> tuple[str, str | None]:
+    """Split a language code from a file name like `video.es.srt`.
+
+    Args:
+        path: File path.
+
+    Returns:
+        The stem without the language suffix and the language code, or the plain stem and None
+        if the part before the extension is not a known language code.
+    """
+    from .languages import LANGUAGES
+
+    stem = Path(path.stem)
+    code = stem.suffix.lstrip(".").lower()
+    if code in LANGUAGES:
+        return stem.stem, code
+    return path.stem, None
