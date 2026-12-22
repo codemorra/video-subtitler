@@ -1,0 +1,42 @@
+[project]
+name = "video-subtitler"
+version = "0.1.0"
+description = "Local CLI to transcribe, translate and embed video subtitles"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "faster-whisper>=1.2,<2",
+    # faster-whisper 1.2.1 passes av.open(metadata_errors=...), which PyAV 19 removed
+    "av<19",
+]
+
+[project.scripts]
+subtitler = "video_subtitler.cli:main"
+
+[dependency-groups]
+dev = ["mypy>=1.13", "pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["faster_whisper.*", "av.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
