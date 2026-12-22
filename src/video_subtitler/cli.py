@@ -33,7 +33,14 @@ from .files import (
     split_language_suffix,
 )
 from .languages import Language, get_language
-from .media import NewTrack, choose_track, extract_track, mux, subtitle_tracks
+from .media import (
+    NewTrack,
+    SubtitleTrack,
+    choose_track,
+    extract_track,
+    mux,
+    subtitle_tracks,
+)
 from .ollama import OllamaError, chat, list_models
 from .progress import Progress
 from .srt import Cue, read_srt, write_srt
@@ -141,6 +148,57 @@ def resolve_inputs(
         raise UsageError(str(error)) from error
 
 
+def report_language(transcript: Any) -> None:
+    """Print the detected language of a started transcript (nothing if it was given)."""
+    if transcript.probability is not None:
+        print(
+            f"  language: {transcript.language} (p={transcript.probability:.2f})",
+            file=sys.stderr,
+        )
+
+
+def transcribe_cues(transcript: Any, music: bool) -> list[Cue]:
+    """Decode a started transcript with a progress display.
+
+    Args:
+        transcript: `Transcript` from `start_transcription()`.
+        music: Whether music mode is on (only used for the hint in the error message).
+
+    Returns:
+        The cues.
+
+    Raises:
+        FileFailed: If no speech was found.
+    """
+    progress = Progress("transcribing")
+    cues: list[Cue] = transcript.cues(progress.update)
+    if not cues:
+        raise FileFailed("no speech found" + ("" if music else " (try --music)"))
+    progress.finish(f"{len(cues)} cues")
+    return cues
+
+
+def embedded_cues(video: Path, track: SubtitleTrack) -> list[Cue]:
+    """Extract the cues of an embedded text subtitle track.
+
+    Args:
+        video: Media file.
+        track: Track chosen with `choose_track()`.
+
+    Returns:
+        The cues of the track.
+    """
+    print(
+        f"  using subtitle track {track.number} ({track.codec}, "
+        f"{track.language.name if track.language else 'language unknown'})",
+        file=sys.stderr,
+    )
+    with tempfile.TemporaryDirectory(prefix="subtitler-") as temp_dir:
+        extracted = Path(temp_dir) / "track.srt"
+        extract_track(video, track, extracted)
+        return read_srt(extracted)
+
+
 def cmd_transcribe(args: argparse.Namespace) -> int:
     """Transcribe videos into SRT files in the spoken language.
 
@@ -166,21 +224,13 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
         from .transcribe import start_transcription
 
         transcript = start_transcription(model(), item.path, args.source, args.music)
-        if transcript.probability is not None:
-            print(
-                f"  language: {transcript.language} (p={transcript.probability:.2f})",
-                file=sys.stderr,
-            )
+        report_language(transcript)
         output = target(transcript.language)
         check_output(output, [item.path], args.overwrite)
 
-        progress = Progress("transcribing")
-        cues = transcript.cues(progress.update)
-        if not cues:
-            raise FileFailed("no speech found" + ("" if args.music else " (try --music)"))
+        cues = transcribe_cues(transcript, args.music)
         with atomic_output(output) as temp:
             write_srt(cues, temp)
-        progress.finish(f"{len(cues)} cues")
         print(f"  -> {output}", file=sys.stderr)
 
     return run_each(items, errors, process)
@@ -278,15 +328,7 @@ def cmd_translate(args: argparse.Namespace) -> int:
             source = get_language(source_code) if source_code else None
         else:
             track = choose_track(subtitle_tracks(item.path), args.track, target)
-            print(
-                f"  using subtitle track {track.number} ({track.codec}, "
-                f"{track.language.name if track.language else 'language unknown'})",
-                file=sys.stderr,
-            )
-            with tempfile.TemporaryDirectory(prefix="subtitler-") as temp_dir:
-                extracted = Path(temp_dir) / "track.srt"
-                extract_track(item.path, track, extracted)
-                cues = read_srt(extracted)
+            cues = embedded_cues(item.path, track)
             source = get_language(args.source) if args.source else track.language
 
         if source == target:
@@ -347,6 +389,102 @@ def cmd_mux(args: argparse.Namespace) -> int:
     return run_each([video], [], process)
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    """Create translated subtitles and embed them into copies of the videos in one pass.
+
+    Args:
+        args: Parsed arguments of the `run` subcommand.
+
+    Returns:
+        Exit code.
+
+    Raises:
+        UsageError: If `--track` is combined with `--source audio`.
+    """
+    if args.track is not None and args.input_source == "audio":
+        raise UsageError("--track cannot be combined with --source audio")
+    target = get_language(args.to)
+    config = load_config()
+    items, errors, to_directory = resolve_inputs(args, VIDEO_SUFFIXES)
+    ollama = ollama_settings(args) if items else ("", "")
+    model = lazy_model(args.whisper_model or config.whisper_model)
+
+    def process(item: InputFile) -> None:
+        name = f"{item.path.stem}.{target.code}{item.path.suffix}"
+        output = output_path(item, name, args.output, to_directory)
+        if output.suffix.lower() != item.path.suffix.lower():
+            raise FileFailed(f"output must keep the container type ({item.path.suffix})")
+        check_output(output, [item.path], args.overwrite)
+        # SRTs kept with --keep-srt are named like the output without its language part
+        base = output.stem.removesuffix(f".{target.code}")
+
+        def srt_path(code: str) -> Path:
+            return output.with_name(f"{base}.{code}.srt")
+
+        if args.keep_srt:
+            check_output(srt_path(target.code), [item.path], args.overwrite)
+
+        track = None
+        if args.input_source != "audio":
+            tracks = subtitle_tracks(item.path)
+            if args.track is None and any(t.is_text and t.language == target for t in tracks):
+                raise SkipFile(
+                    f"already has {target.name} subtitles (use --source audio to transcribe anyway)"
+                )
+            try:
+                track = choose_track(tracks, args.track, target)
+            except ValueError as error:
+                if args.input_source == "subtitles" or args.track is not None:
+                    raise FileFailed(str(error)) from error
+                print("  no suitable subtitle track, transcribing the audio", file=sys.stderr)
+
+        source: Language | None
+        if track is not None:
+            cues = embedded_cues(item.path, track)
+            source = get_language(args.source) if args.source else track.language
+        else:
+            from .transcribe import start_transcription
+
+            transcript = start_transcription(model(), item.path, args.source, args.music)
+            report_language(transcript)
+            source = get_language(transcript.language)
+            if args.keep_srt:
+                check_output(srt_path(source.code), [item.path], args.overwrite)
+            cues = transcribe_cues(transcript, args.music)
+        if not cues:
+            raise FileFailed("no subtitle lines found")
+
+        # (cues, language) per new track; the first one becomes the default track
+        new_tracks: list[tuple[list[Cue], Language | None]] = []
+        if source != target:
+            translated = translate_cues(cues, source, target, ollama, args.batch_size)
+            new_tracks.append((translated, target))
+        elif track is not None:
+            raise SkipFile(f"subtitles are already in {target.name}")
+        # An embedded original already exists in the video; only a transcript is added
+        if track is None and (not args.no_original or not new_tracks):
+            new_tracks.append((cues, source))
+
+        with tempfile.TemporaryDirectory(prefix="subtitler-") as temp_dir:
+            embed = []
+            for number, (track_cues, language) in enumerate(new_tracks):
+                code = language.code if language else "und"
+                if args.keep_srt:
+                    path = srt_path(code)
+                    with atomic_output(path) as temp:
+                        write_srt(track_cues, temp)
+                    print(f"  -> {path}", file=sys.stderr)
+                else:
+                    path = Path(temp_dir) / f"{number}.{code}.srt"
+                    write_srt(track_cues, path)
+                embed.append(NewTrack(path, language, default=number == 0))
+            with atomic_output(output) as temp:
+                mux(item.path, embed, temp)
+        print(f"  -> {output}", file=sys.stderr)
+
+    return run_each(items, errors, process)
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     """Show, set or interactively configure the settings.
 
@@ -390,14 +528,19 @@ def add_output_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_transcribe_options(parser: argparse.ArgumentParser) -> None:
-    """Add the Whisper options, shared by `transcribe` and `run`."""
+def add_transcribe_options(parser: argparse.ArgumentParser, source_help: str) -> None:
+    """Add the Whisper options, shared by `transcribe` and `run`.
+
+    Args:
+        parser: Subcommand parser.
+        source_help: Help text of `--from`, which differs between the commands.
+    """
     parser.add_argument(
         "--from",
         dest="source",
         type=language_code,
         metavar="LANG",
-        help="spoken language (default: auto-detect)",
+        help=source_help,
     )
     parser.add_argument(
         "--music",
@@ -453,6 +596,38 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
+    run = commands.add_parser(
+        "run",
+        help="transcribe or extract, translate and embed in one pass",
+        description="Create <name>.<lang><ext> with a translated subtitle track (default track) "
+        "and, when the audio was transcribed, the original-language track. Uses an embedded "
+        "text subtitle track as source if there is one, otherwise transcribes the audio. "
+        "Videos that already have subtitles in the target language are skipped.",
+    )
+    run.add_argument("inputs", nargs="+", type=Path, metavar="VIDEO", help="file or directory")
+    add_transcribe_options(
+        run, "source language (default: subtitle track tag, or auto-detect from the audio)"
+    )
+    add_translate_options(run)
+    run.add_argument(
+        "--source",
+        dest="input_source",
+        choices=["auto", "audio", "subtitles"],
+        default="auto",
+        help="where the original text comes from: embedded subtitles if available (auto), "
+        "always the audio, or only embedded subtitles (default: %(default)s)",
+    )
+    run.add_argument(
+        "--no-original",
+        action="store_true",
+        help="do not add the transcribed original-language track",
+    )
+    run.add_argument(
+        "--keep-srt", action="store_true", help="also write the SRT files next to the output"
+    )
+    add_output_options(run)
+    run.set_defaults(handler=cmd_run)
+
     transcribe = commands.add_parser(
         "transcribe",
         help="speech to SRT in the spoken language",
@@ -461,7 +636,7 @@ def build_parser() -> argparse.ArgumentParser:
     transcribe.add_argument(
         "inputs", nargs="+", type=Path, metavar="VIDEO", help="file or directory"
     )
-    add_transcribe_options(transcribe)
+    add_transcribe_options(transcribe, "spoken language (default: auto-detect)")
     add_output_options(transcribe)
     transcribe.set_defaults(handler=cmd_transcribe)
 

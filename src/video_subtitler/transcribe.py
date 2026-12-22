@@ -12,6 +12,11 @@ MAX_PAUSE = 1.0
 MAX_CUE_DURATION = 6.0
 MAX_CUE_CHARS = 84
 
+# Number of 30-s windows Whisper may use to detect the language. Detection stops at the first
+# confident window, so this only costs time when the start is ambiguous, e.g. an instrumental intro
+# without the voice filter (one window detected Russian for a Spanish/English song).
+LANGUAGE_DETECTION_WINDOWS = 4
+
 
 @dataclass(frozen=True)
 class Word:
@@ -150,6 +155,7 @@ def start_transcription(model: Any, video: Path, language: str | None, music: bo
         beam_size=5,
         vad_filter=not music,
         word_timestamps=music,
+        language_detection_segments=LANGUAGE_DETECTION_WINDOWS,
     )
     return Transcript(
         language=info.language,
