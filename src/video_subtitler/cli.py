@@ -448,7 +448,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             transcript = start_transcription(model(), item.path, args.source, args.music)
             report_language(transcript)
             source = get_language(transcript.language)
-            if args.keep_srt:
+            # The transcript is only written when it becomes a track (see below)
+            if args.keep_srt and (not args.no_original or source == target):
                 check_output(srt_path(source.code), [item.path], args.overwrite)
             cues = transcribe_cues(transcript, args.music)
         if not cues:
