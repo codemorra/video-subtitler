@@ -545,7 +545,7 @@ def add_transcribe_options(parser: argparse.ArgumentParser, source_help: str) ->
     parser.add_argument(
         "--music",
         action="store_true",
-        help="for songs: keep sung passages and split cues by word timing",
+        help="for songs: keep sung passages (no voice filter, no clipping to detected speech)",
     )
     parser.add_argument(
         "--whisper-model", metavar="NAME", help="override the configured Whisper model"

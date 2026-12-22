@@ -1,4 +1,10 @@
-"""Speech to timed text with faster-whisper."""
+"""Speech to timed text with faster-whisper.
+
+Cue timing is built from word timestamps instead of Whisper's segment times: segments often start
+at the end of the previous segment and include pauses, so subtitles would appear too early and
+stay too long. Word timings are refined further (see `cues_from_words`, `clip_to_speech` and
+`finalize_timing`).
+"""
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -7,10 +13,35 @@ from typing import Any
 
 from .srt import Cue
 
-# Limits for rebuilding cues from word timestamps in music mode
+SAMPLE_RATE = 16000
+
+# Limits for splitting a segment into cues
 MAX_PAUSE = 1.0
 MAX_CUE_DURATION = 6.0
 MAX_CUE_CHARS = 84
+
+# Whisper assigns pauses to the neighbouring word, so the first word of a line often starts right
+# after the previous line and the last word runs into the following pause. Words at the edge of a
+# cue are cut to this length (90th percentile of word durations in the test song: 0.82 s).
+MAX_EDGE_WORD = 0.8
+
+# At a pause, up to this many words after the last sentence end move to the next cue
+MAX_MOVED_WORDS = 2
+SENTENCE_ENDS = (".", "!", "?", "…", "。", "！", "？")
+
+# After a split at a length limit, the remainder should have at least this many words
+MIN_SPLIT_WORDS = 3
+
+# Shorter cues cannot be read
+MIN_CUE_DURATION = 1.0
+
+# A cue may stay this long after the speech ended, unless the next cue starts earlier
+LINGER = 1.0
+
+# Speech detection for clipping cues: shorter pauses than faster-whisper's default (2 s) so that
+# pauses between sentences count, and a small padding so subtitles appear just before the voice
+CLIP_MIN_SILENCE_MS = 500
+CLIP_SPEECH_PAD_MS = 200
 
 # Number of 30-s windows Whisper may use to detect the language. Detection stops at the first
 # confident window, so this only costs time when the start is ambiguous, e.g. an instrumental intro
@@ -51,13 +82,105 @@ def load_model(name: str) -> Any:
     return WhisperModel(name, device="cpu", compute_type="auto")
 
 
+def _unfinished_tail(words: list[Word]) -> list[Word]:
+    """Return the words after the last sentence end, if they are at most `MAX_MOVED_WORDS`.
+
+    Args:
+        words: Words of the cue being closed at a pause.
+
+    Returns:
+        The short unfinished tail, or an empty list if the cue ends a sentence or the tail is
+        too long to be a misplaced sentence start.
+    """
+    ends = [i for i, word in enumerate(words) if word.text.rstrip().endswith(SENTENCE_ENDS)]
+    tail = words[ends[-1] + 1 :] if ends else list(words)
+    return tail if len(tail) <= MAX_MOVED_WORDS else []
+
+
+def _text(words: list[Word]) -> str:
+    """Join word texts; Whisper's words carry their own spacing, which also works for languages
+    without spaces between words."""
+    return "".join(word.text for word in words).strip()
+
+
+def _group_words(words: Iterable[Word]) -> list[tuple[list[Word], bool]]:
+    """Split the words of one segment into groups at pauses and at length limits.
+
+    Args:
+        words: Words in time order.
+
+    Returns:
+        Groups of words, each with a flag telling whether it continues the previous group after a
+        split at a length limit (as opposed to a pause).
+    """
+    groups: list[tuple[list[Word], bool]] = []
+    current: list[Word] = []
+    continues = False
+
+    def close(next_continues: bool) -> None:
+        nonlocal current, continues
+        if current:
+            groups.append((current, continues))
+        current = []
+        continues = next_continues
+
+    for word in words:
+        if not word.text.strip():
+            continue
+        if current:
+            if word.start - current[-1].end > MAX_PAUSE:
+                # Around long pauses Whisper often places the first words of a sentence too early
+                # ("Wer" | 28 s pause | "da?"). A short unfinished tail is moved to the next group
+                # and takes its start time, so the sentence is shown together when it is spoken.
+                tail = _unfinished_tail(current)
+                del current[len(current) - len(tail) :]
+                close(False)
+                current.extend(Word(word.start, word.start, w.text) for w in tail)
+            elif (
+                word.end - current[0].start > MAX_CUE_DURATION
+                or len(_text([*current, word])) > MAX_CUE_CHARS
+            ):
+                close(True)
+        current.append(word)
+    close(False)
+    return groups
+
+
+def _rebalance(groups: list[tuple[list[Word], bool]]) -> None:
+    """Avoid tiny remainders after a split at a length limit, in place.
+
+    A remainder of fewer than `MIN_SPLIT_WORDS` words ("tritt.") is hard to read and LLMs tend to
+    merge it into the previous line when translating, which shifts all following lines. Such a
+    remainder takes over the end of the previous group: preferably everything after the previous
+    group's last sentence end, otherwise single words until it is long enough.
+
+    Args:
+        groups: Result of `_group_words()`; modified in place.
+    """
+    for index in range(1, len(groups)):
+        previous, (current, continues) = groups[index - 1][0], groups[index]
+        if not continues or len(current) >= MIN_SPLIT_WORDS:
+            continue
+        ends = [
+            i for i, word in enumerate(previous[:-1]) if word.text.rstrip().endswith(SENTENCE_ENDS)
+        ]
+        if ends and len(_text(previous[ends[-1] + 1 :] + current)) <= MAX_CUE_CHARS:
+            current[:0] = previous[ends[-1] + 1 :]
+            del previous[ends[-1] + 1 :]
+            continue
+        while len(current) < MIN_SPLIT_WORDS and len(previous) > len(current) + 1:
+            current.insert(0, previous.pop())
+
+
 def cues_from_words(words: Iterable[Word]) -> list[Cue]:
     """Group the words of one segment into cues, splitting at pauses and at length limits.
 
     A new cue starts when the pause to the previous word exceeds `MAX_PAUSE`, or when adding the
     word would make the cue longer than `MAX_CUE_DURATION` seconds or `MAX_CUE_CHARS` characters.
-    Cue times are the first word's start and the last word's end, so instrumental parts between
-    lines are not covered by a cue.
+    At a pause, a short unfinished sentence start moves to the next cue (see `_unfinished_tail`);
+    after a length split, tiny remainders are rebalanced (see `_rebalance`). A cue runs from its
+    first word's start to its last word's end; edge words longer than `MAX_EDGE_WORD` are
+    shortened on their outer side.
 
     Args:
         words: Words in time order.
@@ -65,32 +188,85 @@ def cues_from_words(words: Iterable[Word]) -> list[Cue]:
     Returns:
         The cues.
     """
-    cues: list[Cue] = []
-    current: list[Word] = []
-
-    def flush() -> None:
-        # Whisper's word texts carry their own spacing, so plain joining also works for
-        # languages without spaces between words
-        text = "".join(word.text for word in current).strip()
-        if text:
-            cues.append(Cue(current[0].start, current[-1].end, text))
-        current.clear()
-
-    for word in words:
-        if not word.text.strip():
-            continue
-        if current:
-            text = "".join(w.text for w in current) + word.text
-            if (
-                word.start - current[-1].end > MAX_PAUSE
-                or word.end - current[0].start > MAX_CUE_DURATION
-                or len(text.strip()) > MAX_CUE_CHARS
-            ):
-                flush()
-        current.append(word)
-    if current:
-        flush()
+    groups = _group_words(words)
+    _rebalance(groups)
+    cues = []
+    for group, _ in groups:
+        first, last = group[0], group[-1]
+        start = max(first.start, first.end - MAX_EDGE_WORD)
+        end = min(last.end, last.start + MAX_EDGE_WORD)
+        cues.append(Cue(start, max(end, start), _text(group)))
     return cues
+
+
+def clip_to_speech(cues: list[Cue], regions: list[tuple[float, float]]) -> list[Cue]:
+    """Shrink cues to the detected speech they overlap.
+
+    A cue starts no earlier than the first speech region it overlaps and ends no later than the
+    last one. Cues without any overlapping region are kept unchanged rather than dropped, since
+    the text was recognized and speech detection can miss quiet speech.
+
+    Args:
+        cues: Cues in time order.
+        regions: Speech regions (start, end) in seconds, in time order.
+
+    Returns:
+        The clipped cues.
+    """
+    clipped = []
+    for cue in cues:
+        overlapping = [(s, e) for s, e in regions if s < cue.end and e > cue.start]
+        if overlapping:
+            start = max(cue.start, overlapping[0][0])
+            end = min(cue.end, overlapping[-1][1])
+            clipped.append(Cue(start, max(end, start), cue.text))
+        else:
+            clipped.append(cue)
+    return clipped
+
+
+def finalize_timing(
+    cues: list[Cue], minimum: float = MIN_CUE_DURATION, linger: float = LINGER
+) -> list[Cue]:
+    """Give cues a readable display time without overlapping the next cue.
+
+    Each cue stays `linger` seconds after its end and at least `minimum` seconds in total, but
+    always ends when the next cue starts. Existing overlaps are removed the same way.
+
+    Args:
+        cues: Cues in time order.
+        minimum: Minimum display time in seconds.
+        linger: Extra display time after the speech ended, in seconds.
+
+    Returns:
+        The adjusted cues.
+    """
+    adjusted = []
+    for index, cue in enumerate(cues):
+        limit = cues[index + 1].start if index + 1 < len(cues) else float("inf")
+        end = min(max(cue.end + linger, cue.start + minimum), limit)
+        adjusted.append(Cue(cue.start, max(end, cue.start), cue.text))
+    return adjusted
+
+
+def speech_regions(audio: Any) -> list[tuple[float, float]]:
+    """Detect speech with Silero VAD (bundled with faster-whisper).
+
+    Args:
+        audio: Mono 16 kHz audio samples (numpy array).
+
+    Returns:
+        Speech regions (start, end) in seconds.
+    """
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    options = VadOptions(
+        min_silence_duration_ms=CLIP_MIN_SILENCE_MS, speech_pad_ms=CLIP_SPEECH_PAD_MS
+    )
+    return [
+        (region["start"] / SAMPLE_RATE, region["end"] / SAMPLE_RATE)
+        for region in get_speech_timestamps(audio, options)
+    ]
 
 
 @dataclass
@@ -105,7 +281,7 @@ class Transcript:
         language: Detected or given Whisper language code.
         probability: Detection probability, or None if the language was given.
         duration: Audio duration in seconds.
-        music: Whether cues are rebuilt from word timestamps.
+        music: Music mode: no clipping to detected speech (it misses singing).
     """
 
     language: str
@@ -113,9 +289,10 @@ class Transcript:
     duration: float
     music: bool
     _segments: Iterable[Any]
+    _audio: Any
 
     def cues(self, on_progress: Callable[[float], None] | None = None) -> list[Cue]:
-        """Decode all segments into cues.
+        """Decode all segments into cues with refined timing.
 
         Args:
             on_progress: Called with the processed share of the audio (0..1) per segment.
@@ -125,15 +302,14 @@ class Transcript:
         """
         cues: list[Cue] = []
         for segment in self._segments:
-            if self.music:
-                # Segments follow the sung lines; words only refine timing and split long lines
-                words = [Word(w.start, w.end, w.word) for w in segment.words or []]
-                cues.extend(cues_from_words(words))
-            elif text := segment.text.strip():
-                cues.append(Cue(segment.start, segment.end, text))
+            # Segments follow sentences or sung lines; words refine timing and split long ones
+            words = [Word(w.start, w.end, w.word) for w in segment.words or []]
+            cues.extend(cues_from_words(words))
             if on_progress and self.duration:
                 on_progress(segment.end / self.duration)
-        return cues
+        if cues and not self.music:
+            cues = clip_to_speech(cues, speech_regions(self._audio))
+        return finalize_timing(cues)
 
 
 def start_transcription(model: Any, video: Path, language: str | None, music: bool) -> Transcript:
@@ -143,18 +319,22 @@ def start_transcription(model: Any, video: Path, language: str | None, music: bo
         model: Model from `load_model()`.
         video: Input file; decoded via PyAV.
         language: Whisper language code, or None to auto-detect.
-        music: Disable the voice activity filter (it drops sung passages) and use word timestamps
-            to rebuild cues.
+        music: Disable the voice activity filter and the clipping to detected speech; both miss
+            sung passages.
 
     Returns:
         The started transcript with the language already known.
     """
+    from faster_whisper.audio import decode_audio
+
+    # Decoded once here and shared by Whisper and the speech detection for clipping
+    audio = decode_audio(str(video), sampling_rate=SAMPLE_RATE)
     segments, info = model.transcribe(
-        str(video),
+        audio,
         language=language,
         beam_size=5,
         vad_filter=not music,
-        word_timestamps=music,
+        word_timestamps=True,
         language_detection_segments=LANGUAGE_DETECTION_WINDOWS,
     )
     return Transcript(
@@ -163,4 +343,5 @@ def start_transcription(model: Any, video: Path, language: str | None, music: bo
         duration=info.duration,
         music=music,
         _segments=segments,
+        _audio=audio,
     )
