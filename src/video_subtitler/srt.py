@@ -34,6 +34,7 @@ def format_timestamp(seconds: float) -> str:
 
 
 def _seconds(hours: str, minutes: str, secs: str, fraction: str) -> float:
+    """Convert the parts of an SRT timestamp to seconds."""
     # The fraction is the digit string after the separator: "5" means 500 ms, not 5 ms
     return int(hours) * 3600 + int(minutes) * 60 + int(secs) + int(fraction.ljust(3, "0")) / 1000
 

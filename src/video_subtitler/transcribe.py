@@ -118,6 +118,7 @@ def _group_words(words: Iterable[Word]) -> list[tuple[list[Word], bool]]:
     continues = False
 
     def close(next_continues: bool) -> None:
+        """Finish the current group and start a new one."""
         nonlocal current, continues
         if current:
             groups.append((current, continues))

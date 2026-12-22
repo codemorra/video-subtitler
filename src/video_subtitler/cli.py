@@ -111,6 +111,7 @@ def lazy_model(name: str) -> Callable[[], Any]:
     model: Any = None
 
     def get() -> Any:
+        """Return the model, loading it on the first call."""
         nonlocal model
         if model is None:
             from .transcribe import load_model
@@ -251,7 +252,10 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
     model = lazy_model(args.whisper_model or config.whisper_model)
 
     def process(item: InputFile) -> None:
+        """Transcribe one video into an SRT file."""
+
         def target(language: str) -> Path:
+            """Output path for a transcript in the given language."""
             name = f"{item.path.stem}.{language}.srt"
             return output_path(item, name, args.output, to_directory)
 
@@ -366,6 +370,7 @@ def cmd_translate(args: argparse.Namespace) -> int:
     ollama = ollama_settings(args) if items else ("", "")
 
     def process(item: InputFile) -> None:
+        """Translate one SRT file or video track into one SRT file per target language."""
         is_srt = item.path.suffix.lower() == ".srt"
         source: Language | None = None
         remaining = targets
@@ -433,6 +438,7 @@ def cmd_mux(args: argparse.Namespace) -> int:
     to_directory = output_is_directory(args.output, [video])
 
     def process(item: InputFile) -> None:
+        """Embed the SRT files into a copy of the video."""
         name = f"{item.path.stem}.subs{item.path.suffix}"
         output = output_path(item, name, args.output, to_directory)
         if output.suffix.lower() != item.path.suffix.lower():
@@ -481,6 +487,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     model = lazy_model(args.whisper_model or config.whisper_model)
 
     def process(item: InputFile) -> None:
+        """Create the subtitled copy of one video."""
         name = f"{item.path.stem}.{label}{item.path.suffix}"
         output = output_path(item, name, args.output, to_directory)
         if output.suffix.lower() != item.path.suffix.lower():
@@ -490,6 +497,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         base = output.stem.removesuffix(f".{label}")
 
         def srt_path(code: str) -> Path:
+            """Path of a kept SRT file for the given language code."""
             return output.with_name(f"{base}.{code}.srt")
 
         remaining = targets

@@ -59,6 +59,7 @@ def expand_inputs(paths: list[Path], suffixes: frozenset[str]) -> tuple[list[Inp
     seen: set[Path] = set()
 
     def add(item: InputFile) -> None:
+        """Add a file unless it was already added via another argument."""
         key = item.path.resolve()
         if key not in seen:
             seen.add(key)
