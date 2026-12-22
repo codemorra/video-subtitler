@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -99,17 +100,17 @@ def subtitle_tracks(video: Path) -> list[SubtitleTrack]:
 
 
 def choose_track(
-    tracks: list[SubtitleTrack], number: int | None, target: Language
+    tracks: list[SubtitleTrack], number: int | None, targets: Collection[Language]
 ) -> SubtitleTrack:
     """Pick the subtitle track to translate.
 
     Args:
         tracks: Tracks from `subtitle_tracks()`.
         number: Explicitly requested track number, or None to choose automatically.
-        target: Target language; tracks already in it are not chosen automatically.
+        targets: Target languages; tracks already in one of them are not chosen automatically.
 
     Returns:
-        The requested track, or the first text track whose language differs from the target.
+        The requested track, or the first text track whose language is none of the targets.
 
     Raises:
         ValueError: If the requested track does not exist or is image-based, or no suitable track
@@ -123,9 +124,9 @@ def choose_track(
             raise ValueError(f"subtitle track {number} is image-based ({track.codec})")
         return track
     for track in tracks:
-        if track.is_text and track.language != target:
+        if track.is_text and track.language not in targets:
             return track
-    raise ValueError("no text subtitle track in another language than the target found")
+    raise ValueError("no text subtitle track in a language other than the target languages found")
 
 
 def extract_track(video: Path, track: SubtitleTrack, output: Path) -> None:

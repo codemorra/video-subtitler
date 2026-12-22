@@ -64,6 +64,44 @@ def language_code(value: str) -> str:
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
+def language_codes(value: str) -> list[str]:
+    """Argparse type for `--to`: comma-separated language codes, each validated, no duplicates."""
+    codes = [language_code(part.strip()) for part in value.split(",")]
+    duplicates = sorted({code for code in codes if codes.count(code) > 1})
+    if duplicates:
+        raise argparse.ArgumentTypeError(f"language given more than once: {', '.join(duplicates)}")
+    return codes
+
+
+def drop_targets(targets: list[Language], reasons: dict[Language, str]) -> list[Language]:
+    """Leave out target languages that need no work and report them.
+
+    Args:
+        targets: Target languages still to do, in order.
+        reasons: Why a target is left out; targets without a reason are kept.
+
+    Returns:
+        The remaining targets, in order.
+
+    Raises:
+        SkipFile: If no target is left; the message lists the reasons.
+    """
+    remaining = [target for target in targets if target not in reasons]
+    if not remaining:
+        raise SkipFile("; ".join(reasons[target] for target in targets))
+    for target in targets:
+        if target in reasons:
+            print(f"  leaving out {target.name}: {reasons[target]}", file=sys.stderr)
+    return remaining
+
+
+def drop_source(targets: list[Language], source: Language | None) -> list[Language]:
+    """Leave out the source language if it is one of the targets (see `drop_targets`)."""
+    if source is None or source not in targets:
+        return targets
+    return drop_targets(targets, {source: f"subtitles are already in {source.name}"})
+
+
 def lazy_model(name: str) -> Callable[[], Any]:
     """Return a function that loads the Whisper model on first call and then reuses it.
 
@@ -271,6 +309,7 @@ def translate_cues(
     target: Language,
     ollama: tuple[str, str],
     batch_size: int,
+    counter: tuple[int, int] | None = None,
 ) -> list[Cue]:
     """Translate cues via Ollama with a progress display.
 
@@ -280,6 +319,7 @@ def translate_cues(
         target: Target language.
         ollama: (URL, model) from `ollama_settings()`.
         batch_size: Lines per request.
+        counter: (number, total) of this target when translating into several languages.
 
     Returns:
         The translated cues.
@@ -289,8 +329,9 @@ def translate_cues(
         lambda messages: chat(url, model, messages, RESPONSE_SCHEMA), source, target, batch_size
     )
     progress = Progress("translating")
+    position = f" ({counter[0]}/{counter[1]})" if counter else ""
     print(
-        f"  translating {source.name if source else 'unknown language'} -> {target.name}",
+        f"  translating {source.name if source else 'unknown language'} -> {target.name}{position}",
         file=sys.stderr,
     )
     progress.update(0.0, f"0/{len(cues)} lines")
@@ -302,43 +343,71 @@ def translate_cues(
 
 
 def cmd_translate(args: argparse.Namespace) -> int:
-    """Translate SRT files or embedded subtitle tracks into SRT files.
+    """Translate SRT files or embedded subtitle tracks into one SRT file per target language.
 
     Args:
         args: Parsed arguments of the `translate` subcommand.
 
     Returns:
         Exit code.
+
+    Raises:
+        UsageError: If `-o` is an existing file but several target languages are given.
     """
-    target = get_language(args.to)
+    targets = [get_language(code) for code in args.to]
     items, errors, to_directory = resolve_inputs(args, SRT_SUFFIXES)
+    # Several targets give several files per input, so `-o` can only be a directory
+    if len(targets) > 1 and args.output is not None and not to_directory:
+        if Path(args.output).is_file():
+            raise UsageError(
+                f"-o {args.output}: must be a directory when translating into several languages"
+            )
+        to_directory = True
     ollama = ollama_settings(args) if items else ("", "")
 
     def process(item: InputFile) -> None:
         is_srt = item.path.suffix.lower() == ".srt"
-        stem, name_language = split_language_suffix(item.path) if is_srt else (item.path.stem, None)
-        output = output_path(item, f"{stem}.{target.code}.srt", args.output, to_directory)
-        check_output(output, [item.path], args.overwrite)
-
+        source: Language | None = None
+        remaining = targets
         if is_srt:
             if args.track is not None:
                 raise FileFailed("--track only applies to videos")
-            cues = read_srt(item.path)
+            stem, name_language = split_language_suffix(item.path)
             source_code = args.source or name_language
             source = get_language(source_code) if source_code else None
+            # Dropped before the output checks: that target's output would be the input itself
+            remaining = drop_source(remaining, source)
         else:
-            track = choose_track(subtitle_tracks(item.path), args.track, target)
+            stem = item.path.stem
+
+        outputs: dict[Language, Path] = {}
+        existing: dict[Language, str] = {}
+        for target in remaining:
+            outputs[target] = output_path(
+                item, f"{stem}.{target.code}.srt", args.output, to_directory
+            )
+            try:
+                check_output(outputs[target], [item.path], args.overwrite)
+            except SkipFile as reason:
+                existing[target] = str(reason)
+        remaining = drop_targets(remaining, existing)
+
+        if is_srt:
+            cues = read_srt(item.path)
+        else:
+            track = choose_track(subtitle_tracks(item.path), args.track, targets)
             cues = embedded_cues(item.path, track)
             source = get_language(args.source) if args.source else track.language
-
-        if source == target:
-            raise SkipFile(f"subtitles are already in {target.name}")
+            remaining = drop_source(remaining, source)
         if not cues:
             raise FileFailed("no subtitle lines found")
-        translated = translate_cues(cues, source, target, ollama, args.batch_size)
-        with atomic_output(output) as temp:
-            write_srt(translated, temp)
-        print(f"  -> {output}", file=sys.stderr)
+        # A failing target fails the file; SRTs already written for earlier targets stay
+        for number, target in enumerate(remaining, start=1):
+            counter = (number, len(remaining)) if len(remaining) > 1 else None
+            translated = translate_cues(cues, source, target, ollama, args.batch_size, counter)
+            with atomic_output(outputs[target]) as temp:
+                write_srt(translated, temp)
+            print(f"  -> {outputs[target]}", file=sys.stderr)
 
     return run_each(items, errors, process)
 
@@ -403,36 +472,48 @@ def cmd_run(args: argparse.Namespace) -> int:
     """
     if args.track is not None and args.input_source == "audio":
         raise UsageError("--track cannot be combined with --source audio")
-    target = get_language(args.to)
+    targets = [get_language(code) for code in args.to]
+    # Output label: the target language, or `subs` for several targets
+    label = targets[0].code if len(targets) == 1 else "subs"
     config = load_config()
     items, errors, to_directory = resolve_inputs(args, VIDEO_SUFFIXES)
     ollama = ollama_settings(args) if items else ("", "")
     model = lazy_model(args.whisper_model or config.whisper_model)
 
     def process(item: InputFile) -> None:
-        name = f"{item.path.stem}.{target.code}{item.path.suffix}"
+        name = f"{item.path.stem}.{label}{item.path.suffix}"
         output = output_path(item, name, args.output, to_directory)
         if output.suffix.lower() != item.path.suffix.lower():
             raise FileFailed(f"output must keep the container type ({item.path.suffix})")
         check_output(output, [item.path], args.overwrite)
-        # SRTs kept with --keep-srt are named like the output without its language part
-        base = output.stem.removesuffix(f".{target.code}")
+        # SRTs kept with --keep-srt are named like the output without its label
+        base = output.stem.removesuffix(f".{label}")
 
         def srt_path(code: str) -> Path:
             return output.with_name(f"{base}.{code}.srt")
 
-        if args.keep_srt:
-            check_output(srt_path(target.code), [item.path], args.overwrite)
-
+        remaining = targets
         track = None
+        tracks = subtitle_tracks(item.path) if args.input_source != "audio" else []
+        if args.input_source != "audio" and args.track is None:
+            present = {t.language for t in tracks if t.is_text}
+            remaining = drop_targets(
+                targets,
+                {
+                    target: f"already has {target.name} subtitles "
+                    "(use --source audio to transcribe anyway)"
+                    for target in targets
+                    if target in present
+                },
+            )
+        if args.keep_srt:
+            for target in remaining:
+                check_output(srt_path(target.code), [item.path], args.overwrite)
+
         if args.input_source != "audio":
-            tracks = subtitle_tracks(item.path)
-            if args.track is None and any(t.is_text and t.language == target for t in tracks):
-                raise SkipFile(
-                    f"already has {target.name} subtitles (use --source audio to transcribe anyway)"
-                )
             try:
-                track = choose_track(tracks, args.track, target)
+                # A track in a target left out above is a fine source for the other targets
+                track = choose_track(tracks, args.track, remaining)
             except ValueError as error:
                 if args.input_source == "subtitles" or args.track is not None:
                     raise FileFailed(str(error)) from error
@@ -448,22 +529,31 @@ def cmd_run(args: argparse.Namespace) -> int:
             transcript = start_transcription(model(), item.path, args.source, args.music)
             report_language(transcript)
             source = get_language(transcript.language)
-            # The transcript is only written when it becomes a track (see below)
-            if args.keep_srt and (not args.no_original or source == target):
+            # The transcript as a target track was checked above; as an extra original track it
+            # is only written without --no-original (see below)
+            if args.keep_srt and not args.no_original and source not in remaining:
                 check_output(srt_path(source.code), [item.path], args.overwrite)
             cues = transcribe_cues(transcript, args.music)
+        if track is not None:
+            remaining = drop_source(remaining, source)
         if not cues:
             raise FileFailed("no subtitle lines found")
 
-        # (cues, language) per new track; the first one becomes the default track
+        # (cues, language) per new track in --to order; the first one becomes the default track.
+        # Everything is translated before muxing, so a failing target leaves no partial output.
         new_tracks: list[tuple[list[Cue], Language | None]] = []
-        if source != target:
-            translated = translate_cues(cues, source, target, ollama, args.batch_size)
+        to_translate = [target for target in remaining if target != source]
+        for target in remaining:
+            if target == source:
+                # Only a transcript gets here: an embedded track in a target was dropped above
+                new_tracks.append((cues, source))
+                continue
+            number = to_translate.index(target) + 1
+            counter = (number, len(to_translate)) if len(to_translate) > 1 else None
+            translated = translate_cues(cues, source, target, ollama, args.batch_size, counter)
             new_tracks.append((translated, target))
-        elif track is not None:
-            raise SkipFile(f"subtitles are already in {target.name}")
         # An embedded original already exists in the video; only a transcript is added
-        if track is None and (not args.no_original or not new_tracks):
+        if track is None and not args.no_original and source not in remaining:
             new_tracks.append((cues, source))
 
         with tempfile.TemporaryDirectory(prefix="subtitler-") as temp_dir:
@@ -564,14 +654,18 @@ def positive_int(value: str) -> int:
 def add_translate_options(parser: argparse.ArgumentParser) -> None:
     """Add target language, track selection and Ollama options, shared by `translate` and `run`."""
     parser.add_argument(
-        "--to", required=True, type=language_code, metavar="LANG", help="target language"
+        "--to",
+        required=True,
+        type=language_codes,
+        metavar="LANG[,LANG...]",
+        help="target language; several comma-separated, e.g. de,en",
     )
     parser.add_argument(
         "--track",
         type=int,
         metavar="N",
         help="embedded subtitle track to translate (0 = first subtitle track); "
-        "default: first text track not in the target language",
+        "default: first text track not in a target language",
     )
     parser.add_argument("--model", metavar="NAME", help="override the configured Ollama model")
     parser.add_argument("--ollama-url", metavar="URL", help="override the configured Ollama URL")
@@ -600,10 +694,11 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser(
         "run",
         help="transcribe or extract, translate and embed in one pass",
-        description="Create <name>.<lang><ext> with a translated subtitle track (default track) "
+        description="Create <name>.<lang><ext> (several target languages: <name>.subs<ext>) "
+        "with a translated subtitle track per target language (the first is the default track) "
         "and, when the audio was transcribed, the original-language track. Uses an embedded "
         "text subtitle track as source if there is one, otherwise transcribes the audio. "
-        "Videos that already have subtitles in the target language are skipped.",
+        "Target languages the video already has as text subtitles are left out.",
     )
     run.add_argument("inputs", nargs="+", type=Path, metavar="VIDEO", help="file or directory")
     add_transcribe_options(
@@ -645,7 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
         "translate",
         help="translate SRT files or embedded subtitles into SRT",
         description="Translate SRT files or a video's embedded text subtitle track with Ollama "
-        "into <name>.<lang>.srt. Directories are searched for SRT files.",
+        "into <name>.<lang>.srt per target language. Directories are searched for SRT files.",
     )
     translate.add_argument(
         "inputs", nargs="+", type=Path, metavar="INPUT", help="SRT file, video or directory"
