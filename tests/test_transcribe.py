@@ -1,5 +1,7 @@
 """Tests for cue timing built from word timestamps (no Whisper model involved)."""
 
+import pytest
+
 from video_subtitler.srt import Cue
 from video_subtitler.transcribe import Word, clip_to_speech, cues_from_words, finalize_timing
 
@@ -16,7 +18,7 @@ def even_words(texts: list[str], start: float = 0.0, step: float = 0.3) -> list[
 
 def test_new_cue_after_long_pause() -> None:
     result = cues_from_words(words((0, 0.5, " Hello."), (0.5, 1, " Yes."), (3, 3.5, " Bye.")))
-    assert [c.text for c in result] == ["Hello. Yes.", "Bye."]
+    assert [c.text for c in result] == ["Hello.\nYes.", "Bye."]
     assert (result[1].start, result[1].end) == (3, 3.5)
 
 
@@ -24,6 +26,40 @@ def test_unfinished_tail_moves_to_next_cue_at_a_pause() -> None:
     result = cues_from_words(words((0, 0.5, " Gone."), (0.6, 0.9, " Who"), (29, 29.4, " there?")))
     assert [c.text for c in result] == ["Gone.", "Who there?"]
     assert result[1].start == 29
+
+
+def test_new_cue_at_a_sentence_end() -> None:
+    result = cues_from_words(even_words("Where were you last night? I was at home.".split()))
+    assert [c.text for c in result] == ["Where were you last night?", "I was at home."]
+
+
+def test_short_sentences_share_a_cue_on_separate_lines() -> None:
+    result = cues_from_words(even_words("Coming? No. Then we will go alone.".split()))
+    assert [c.text for c in result] == ["Coming?\nNo.\nThen we will go alone."]
+
+
+def test_short_reply_at_the_end_joins_the_previous_cue() -> None:
+    result = cues_from_words(even_words("Are you coming with us? No.".split()))
+    assert [c.text for c in result] == ["Are you coming with us?\nNo."]
+
+
+def test_short_reply_stays_separate_if_the_merged_cue_would_be_too_long() -> None:
+    texts = [f"word{i:05d}" for i in range(8)]
+    result = cues_from_words(even_words([*texts[:-1], "word00007?", "Never."]))
+    assert [c.text.split()[-1] for c in result] == ["word00007?", "Never."]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Yesterday I met Dr. Smith again",
+        "Wir treffen uns am 3. Januar wieder",
+        "Das geht hier z.B. Montag oder Dienstag",
+        "I really thought... maybe you knew",
+    ],
+)
+def test_no_sentence_break_when_in_doubt(text: str) -> None:
+    assert [c.text for c in cues_from_words(even_words(text.split()))] == [text]
 
 
 def test_split_at_duration_limit() -> None:
