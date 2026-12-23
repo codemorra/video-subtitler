@@ -1,6 +1,6 @@
 [project]
 name = "video-subtitler"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local CLI to transcribe, translate and embed video subtitles"
 readme = "README.md"
 license = "MIT"
