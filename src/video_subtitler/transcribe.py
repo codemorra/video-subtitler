@@ -29,6 +29,16 @@ MAX_EDGE_WORD = 0.8
 MAX_MOVED_WORDS = 2
 SENTENCE_ENDS = (".", "!", "?", "…", "。", "！", "？")
 
+# Punctuation that may follow a sentence end or precede the first letter of a sentence
+CLOSING_MARKS = "\"'”’»«)]"
+OPENING_MARKS = "\"'“”‘„»«([¿¡-–— "
+
+# Common abbreviations (lower case, without the final period) that are followed by a capitalized
+# word. Single letters, short numbers ("3. Januar") and inner periods ("z.B.") are detected by rule.
+ABBREVIATIONS = frozenset(
+    "mr mrs ms dr prof st sr sra srta jr mme mlle vs nr bzw ca hr fr sig dott".split()
+)
+
 # After a split at a length limit, the remainder should have at least this many words
 MIN_SPLIT_WORDS = 3
 
@@ -97,21 +107,56 @@ def _unfinished_tail(words: list[Word]) -> list[Word]:
     return tail if len(tail) <= MAX_MOVED_WORDS else []
 
 
+def _is_sentence_break(word: Word, following: Word) -> bool:
+    """Tell whether a sentence ends between two consecutive words.
+
+    When in doubt (abbreviations, short numbers, lower case afterwards) the answer is no: a missed
+    break only leaves two sentences on one line, a wrong one tears a sentence apart.
+
+    Args:
+        word: Word that may end a sentence.
+        following: The word after it.
+
+    Returns:
+        True if `word` ends a sentence and `following` starts a new one.
+    """
+    text = word.text.strip().rstrip(CLOSING_MARKS)
+    if not text.endswith(SENTENCE_ENDS):
+        return False
+    if following.text.lstrip(OPENING_MARKS)[:1].islower():
+        return False
+    if text.endswith(".") and not text.endswith(".."):
+        core = text.lstrip(OPENING_MARKS).strip(".")
+        is_abbreviation = len(core) == 1 or "." in core or core.lower() in ABBREVIATIONS
+        is_ordinal = core.isdigit() and len(core) <= 2
+        return not (is_abbreviation or is_ordinal)
+    return True
+
+
 def _text(words: list[Word]) -> str:
-    """Join word texts; Whisper's words carry their own spacing, which also works for languages
-    without spaces between words."""
-    return "".join(word.text for word in words).strip()
+    """Join word texts, with a line break between sentences.
+
+    Whisper does not tell speakers apart, so sentences sharing a cue may belong to different
+    speakers. Whisper's words carry their own spacing, which also works for languages without
+    spaces between words.
+    """
+    lines: list[str] = []
+    for index, word in enumerate(words):
+        if index == 0 or _is_sentence_break(words[index - 1], word):
+            lines.append("")
+        lines[-1] += word.text
+    return "\n".join(line.strip() for line in lines)
 
 
 def _group_words(words: Iterable[Word]) -> list[tuple[list[Word], bool]]:
-    """Split the words of one segment into groups at pauses and at length limits.
+    """Split the words of one segment into groups at pauses, sentence ends and length limits.
 
     Args:
         words: Words in time order.
 
     Returns:
         Groups of words, each with a flag telling whether it continues the previous group after a
-        split at a length limit (as opposed to a pause).
+        split at a length limit (as opposed to a pause or a sentence end).
     """
     groups: list[tuple[list[Word], bool]] = []
     current: list[Word] = []
@@ -141,7 +186,14 @@ def _group_words(words: Iterable[Word]) -> list[tuple[list[Word], bool]]:
                 word.end - current[0].start > MAX_CUE_DURATION
                 or len(_text([*current, word])) > MAX_CUE_CHARS
             ):
-                close(True)
+                # The limit may be reached exactly at a sentence end; nothing is torn apart then
+                close(not _is_sentence_break(current[-1], word))
+            elif (
+                _is_sentence_break(current[-1], word)
+                and word.start - current[0].start >= MIN_CUE_DURATION
+            ):
+                # Shorter sentences stay in the group, since their cue would vanish too quickly
+                close(False)
         current.append(word)
     close(False)
     return groups
@@ -173,15 +225,38 @@ def _rebalance(groups: list[tuple[list[Word], bool]]) -> None:
             current.insert(0, previous.pop())
 
 
-def cues_from_words(words: Iterable[Word]) -> list[Cue]:
-    """Group the words of one segment into cues, splitting at pauses and at length limits.
+def _merge_short_end(groups: list[tuple[list[Word], bool]]) -> None:
+    """Merge a very short last sentence into the previous group, in place.
 
-    A new cue starts when the pause to the previous word exceeds `MAX_PAUSE`, or when adding the
-    word would make the cue longer than `MAX_CUE_DURATION` seconds or `MAX_CUE_CHARS` characters.
-    At a pause, a short unfinished sentence start moves to the next cue (see `_unfinished_tail`);
-    after a length split, tiny remainders are rebalanced (see `_rebalance`). A cue runs from its
-    first word's start to its last word's end; edge words longer than `MAX_EDGE_WORD` are
-    shortened on their outer side.
+    The next segment often follows immediately, so a cue with only a short reply ("No.") could
+    vanish before it can be read. Groups are only merged within the pause and length limits.
+
+    Args:
+        groups: Groups of one segment; modified in place.
+    """
+    if len(groups) < 2:
+        return
+    previous, last = groups[-2][0], groups[-1][0]
+    if (
+        last[-1].end - last[0].start < MIN_CUE_DURATION
+        and last[0].start - previous[-1].end <= MAX_PAUSE
+        and last[-1].end - previous[0].start <= MAX_CUE_DURATION
+        and len(_text(previous + last)) <= MAX_CUE_CHARS
+    ):
+        previous.extend(last)
+        groups.pop()
+
+
+def cues_from_words(words: Iterable[Word]) -> list[Cue]:
+    """Group the words of one segment into cues, splitting at pauses, sentence ends and limits.
+
+    A new cue starts when the pause to the previous word exceeds `MAX_PAUSE`, when a sentence ends
+    and the cue lasts at least `MIN_CUE_DURATION` seconds, or when adding the word would make the
+    cue longer than `MAX_CUE_DURATION` seconds or `MAX_CUE_CHARS` characters. Shorter sentences
+    share a cue, one per line. At a pause, a short unfinished sentence start moves to the next cue
+    (see `_unfinished_tail`); after a length split, tiny remainders are rebalanced (see
+    `_rebalance`). A cue runs from its first word's start to its last word's end; edge words longer
+    than `MAX_EDGE_WORD` are shortened on their outer side.
 
     Args:
         words: Words in time order.
@@ -191,6 +266,7 @@ def cues_from_words(words: Iterable[Word]) -> list[Cue]:
     """
     groups = _group_words(words)
     _rebalance(groups)
+    _merge_short_end(groups)
     cues = []
     for group, _ in groups:
         first, last = group[0], group[-1]

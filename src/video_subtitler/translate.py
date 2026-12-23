@@ -26,7 +26,8 @@ SYSTEM_PROMPT = "\n".join(
         "- Lines may contain other languages as well; translate them into {target} too. "
         "Keep lines that are already in {target}.",
         "- Keep translations concise enough to be read as subtitles. "
-        "Keep line breaks inside a line where sensible.",
+        "Keep line breaks between sentences inside a line; they often separate speakers. "
+        "Keep other line breaks where sensible.",
         "- Do not add punctuation that the original line does not have.",
         "- Keep names unchanged. Do not add notes or explanations.",
         '- "context" holds the preceding original lines for reference only; do not translate them.',
